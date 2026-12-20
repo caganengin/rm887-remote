@@ -1,0 +1,335 @@
+# Sony RM-887 kumanda uygulamasi: bu tek dosya hem kaynak kodu hem derleme tarifidir.
+name: RM887 APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Kaynak kodu yaz
+        run: |
+          mkdir -p src res/drawable
+          cat > AndroidManifest.xml <<'DOSYA_SONU'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="tr.kumanda.rm887" android:versionCode="1" android:versionName="1.0">
+              <uses-permission android:name="android.permission.TRANSMIT_IR" />
+              <uses-feature android:name="android.hardware.consumerir" android:required="false" />
+              <application android:label="RM-887 Kumanda" android:icon="@drawable/icon"
+                  android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          DOSYA_SONU
+          cat > res/drawable/icon.xml <<'DOSYA_SONU'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
+              <path android:fillColor="#23262B" android:pathData="M15,3h18v42h-18z" />
+              <path android:fillColor="#D9383A" android:pathData="M27,7h4v4h-4z" />
+              <path android:fillColor="#E8EAED" android:pathData="M18,16h3v3h-3zM23,16h3v3h-3zM28,16h3v3h-3zM18,22h3v3h-3zM23,22h3v3h-3zM28,22h3v3h-3zM18,30h5v9h-5zM26,30h5v9h-5z" />
+          </vector>
+          DOSYA_SONU
+          cat > src/Sirc.java <<'DOSYA_SONU'
+          package tr.kumanda.rm887;
+
+          /** Sony SIRC 12 bit: 7 bit komut + 5 bit cihaz, en dusuk bit once, 40 kHz. */
+          final class Sirc {
+              static final int CARRIER_HZ = 40000;
+              static final int PERIOD_US = 45000;
+
+              static int[] pattern(int device, int command, int frames) {
+                  int data = (command & 0x7F) | ((device & 0x1F) << 7);
+                  int[] out = new int[26 * frames];
+                  int p = 0;
+                  for (int f = 0; f < frames; f++) {
+                      int used = 3000;
+                      out[p++] = 2400;
+                      out[p++] = 600;
+                      for (int b = 0; b < 12; b++) {
+                          int mark = ((data >> b) & 1) == 1 ? 1200 : 600;
+                          out[p++] = mark;
+                          out[p++] = 600;
+                          used += mark + 600;
+                      }
+                      out[p - 1] += PERIOD_US - used; // sonraki kareye kadar bekle
+                  }
+                  return out;
+              }
+          }
+          DOSYA_SONU
+          cat > src/MainActivity.java <<'DOSYA_SONU'
+          package tr.kumanda.rm887;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Context;
+          import android.content.DialogInterface;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.hardware.ConsumerIrManager;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.HandlerThread;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.HapticFeedbackConstants;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              static final int TV = 1, TEXT = 3; // SIRC cihaz numaralari
+              static final int KEY = 0xFF3A3F47, DARK = 0xFF2B2F35;
+
+              private ConsumerIrManager ir;
+              private HandlerThread thread;
+              private Handler worker;
+              private LinearLayout root;
+              private volatile int press; // her basista artar, birakinca tekrari durdurur
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  ir = (ConsumerIrManager) getSystemService(Context.CONSUMER_IR_SERVICE);
+                  thread = new HandlerThread("ir");
+                  thread.start();
+                  worker = new Handler(thread.getLooper());
+
+                  root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xFF17191C);
+                  root.setPadding(dp(14), dp(10), dp(14), dp(14));
+
+                  row(key("SESSİZ", "Sessiz", TV, 20, KEY, false), key("BİLGİ", "Ekran bilgisi", TV, 58, KEY, false),
+                      key("AV", "Giriş seç", TV, 37, KEY, false), key("⏻", "Aç kapat", TV, 21, 0xFFC62F32, false));
+                  row(digit("1", 0), digit("2", 1), digit("3", 2));
+                  row(digit("4", 3), digit("5", 4), digit("6", 5));
+                  row(digit("7", 6), digit("8", 7), digit("9", 8));
+                  row(key("-/--", "Çift haneli kanal", TV, 29, DARK, false), digit("0", 9), key("TV", "TV", TV, 56, DARK, false));
+                  row(key("MENU", "Menü", TV, 96, DARK, false), key("▲", "Yukarı", TV, 116, KEY, true), key("TEXT", "Teletekst", TV, 63, DARK, false));
+                  row(key("◀", "Sol", TV, 52, KEY, true), key("OK", "Tamam", TV, 101, 0xFF4B6E9E, false), key("▶", "Sağ", TV, 51, KEY, true));
+                  row(key("UYKU", "Uyku zamanlayıcı", TV, 54, DARK, false), key("▼", "Aşağı", TV, 117, KEY, true), tester());
+                  row(key("SES +", "Ses aç", TV, 18, KEY, true), key("KANAL +", "Kanal ileri", TV, 16, KEY, true));
+                  row(key("SES −", "Ses kıs", TV, 19, KEY, true), key("KANAL −", "Kanal geri", TV, 17, KEY, true));
+                  row(key("", "Kırmızı", TEXT, 76, 0xFFC62F32, false), key("", "Yeşil", TEXT, 77, 0xFF2E8B45, false),
+                      key("", "Sarı", TEXT, 78, 0xFFD6AE22, false), key("", "Mavi", TEXT, 79, 0xFF2D62B8, false));
+
+                  TextView name = new TextView(this);
+                  name.setText("KV-14LT1E  ·  RM-887");
+                  name.setTextColor(0xFFA4A9B0);
+                  name.setGravity(Gravity.CENTER);
+                  root.addView(name);
+                  setContentView(root);
+
+                  if (!hasIr()) {
+                      new AlertDialog.Builder(this).setTitle("Kızılötesi bulunamadı")
+                          .setMessage("Android bu telefonda kızılötesi verici bildirmiyor. Tuşlar çalışmaz.")
+                          .setPositiveButton("Tamam", null).show();
+                  }
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  press++;
+              }
+
+              @Override
+              protected void onDestroy() {
+                  thread.quitSafely();
+                  super.onDestroy();
+              }
+
+              private boolean hasIr() {
+                  return ir != null && ir.hasIrEmitter();
+              }
+
+              private void send(final int device, final int command, final boolean repeat) {
+                  if (!hasIr()) {
+                      Toast.makeText(this, "Kızılötesi verici yok", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  final int id = ++press;
+                  final int[] pattern = Sirc.pattern(device, command, 3);
+                  worker.post(new Runnable() {
+                      boolean first = true;
+                      @Override
+                      public void run() {
+                          if (!first && press != id) return;
+                          try {
+                              ir.transmit(Sirc.CARRIER_HZ, pattern);
+                          } catch (RuntimeException e) {
+                              fail(e);
+                              return;
+                          }
+                          if (repeat) worker.postDelayed(this, first ? 300 : 60);
+                          first = false;
+                      }
+                  });
+              }
+
+              private void fail(final RuntimeException e) {
+                  runOnUiThread(new Runnable() {
+                      @Override
+                      public void run() {
+                          Toast.makeText(MainActivity.this, "Gönderilemedi: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                      }
+                  });
+              }
+
+              private Button digit(String label, int command) {
+                  Button b = key(label, label, TV, command, KEY, false);
+                  b.setTextSize(22);
+                  return b;
+              }
+
+              private Button key(String label, String spoken, final int device, final int command, int color, final boolean repeat) {
+                  Button b = plain(label, color);
+                  b.setContentDescription(spoken);
+                  b.setOnTouchListener(new View.OnTouchListener() {
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          int a = e.getActionMasked();
+                          if (a == MotionEvent.ACTION_DOWN) {
+                              v.setAlpha(0.55f);
+                              v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                              send(device, command, repeat);
+                          } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                              v.setAlpha(1f);
+                              press++;
+                          }
+                          return true;
+                      }
+                  });
+                  b.setOnClickListener(new View.OnClickListener() { // TalkBack icin
+                      @Override
+                      public void onClick(View v) {
+                          send(device, command, false);
+                      }
+                  });
+                  return b;
+              }
+
+              private Button plain(String label, int color) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setAllCaps(false);
+                  b.setTextColor(Color.WHITE);
+                  b.setTextSize(14);
+                  b.setPadding(0, 0, 0, 0);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setMinHeight(0);
+                  b.setMinimumHeight(0);
+                  b.setStateListAnimator(null);
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(14));
+                  b.setBackground(g);
+                  return b;
+              }
+
+              private Button tester() {
+                  Button b = plain("KOD DENE", DARK);
+                  b.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          showTester();
+                      }
+                  });
+                  return b;
+              }
+
+              private void showTester() {
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(dp(24), dp(8), dp(24), 0);
+                  final EditText dev = number(box, "Cihaz (0-31): TV 1, teletekst 3", "1");
+                  final EditText cmd = number(box, "Komut (0-127)", "0");
+                  final AlertDialog d = new AlertDialog.Builder(this).setTitle("Kod dene").setView(box)
+                      .setPositiveButton("Gönder", null).setNeutralButton("Komut +1", null)
+                      .setNegativeButton("Kapat", null).create();
+                  d.show();
+                  d.getButton(DialogInterface.BUTTON_POSITIVE).setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          send(value(dev, 31), value(cmd, 127), false);
+                      }
+                  });
+                  d.getButton(DialogInterface.BUTTON_NEUTRAL).setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          cmd.setText(String.valueOf(Math.min(127, value(cmd, 127) + 1)));
+                      }
+                  });
+              }
+
+              private EditText number(LinearLayout box, String label, String initial) {
+                  TextView t = new TextView(this);
+                  t.setText(label);
+                  box.addView(t);
+                  EditText e = new EditText(this);
+                  e.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  e.setText(initial);
+                  box.addView(e);
+                  return e;
+              }
+
+              private static int value(EditText e, int max) {
+                  try {
+                      return Math.min(max, Integer.parseInt(e.getText().toString().trim()));
+                  } catch (NumberFormatException x) {
+                      return 0;
+                  }
+              }
+
+              private void row(View... views) {
+                  LinearLayout r = new LinearLayout(this);
+                  for (View v : views) {
+                      LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f);
+                      p.setMargins(dp(4), dp(4), dp(4), dp(4));
+                      r.addView(v, p);
+                  }
+                  root.addView(r, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+              }
+
+              private int dp(int v) {
+                  return Math.round(v * getResources().getDisplayMetrics().density);
+              }
+          }
+          DOSYA_SONU
+
+      - name: APK derle
+        run: |
+          set -euo pipefail
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | grep -E '/[0-9.]+$' | sort -V | tail -1)
+          JAR=$(ls -d "$ANDROID_HOME"/platforms/android-* | grep -E 'android-[0-9]+$' | sort -V | tail -1)/android.jar
+          echo "$BT  $JAR"
+          mkdir -p classes dex
+          "$BT/aapt2" compile --dir res -o res.zip
+          "$BT/aapt2" link -I "$JAR" --manifest AndroidManifest.xml --min-sdk-version 21 --target-sdk-version 34 -o base.apk res.zip
+          javac -encoding UTF-8 -source 8 -target 8 -bootclasspath "$JAR" -d classes src/*.java
+          "$BT/d8" --release --min-api 21 --lib "$JAR" --output dex $(find classes -name '*.class')
+          zip -j base.apk dex/classes.dex
+          "$BT/zipalign" -f 4 base.apk aligned.apk
+          keytool -genkeypair -keystore key.jks -storepass kumanda1 -keypass kumanda1 -alias k -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=RM887"
+          "$BT/apksigner" sign --ks key.jks --ks-pass pass:kumanda1 --out RM887-Kumanda.apk aligned.apk
+          "$BT/apksigner" verify RM887-Kumanda.apk
+
+      - name: Yayinla
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "v${{ github.run_number }}" RM887-Kumanda.apk --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "RM-887 Kumanda" --notes "Sony KV-14LT1E"
